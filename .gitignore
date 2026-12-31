@@ -1,0 +1,48 @@
+# SAM
+.aws-sam/
+samconfig.toml
+
+# Local agent and review files
+.kiro/
+CLAUDE.md
+REVIEW_PROMPT.md
+
+# Local command output
+response.json
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+env/
+venv/
+ENV/
+*.egg-info/
+dist/
+build/
+
+# IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Environment variables
+.env
+.env.local
+
+# Logs
+*.log
+
+# Testing
+.pytest_cache/
+.coverage
+htmlcov/

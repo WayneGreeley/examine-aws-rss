@@ -1,0 +1,227 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: AWS News Learning Agent - AI-powered daily RSS digest with preference learning
+
+Parameters:
+  UserEmail:
+    Type: String
+    NoEcho: true
+    Description: Email address to receive the filtered AWS news digest
+    AllowedPattern: '^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$'
+    ConstraintDescription: Must be a valid email address
+
+  SigningKeySecretArn:
+    Type: String
+    Description: ARN of the signing-key secret created by secret-template.yaml
+    AllowedPattern: '^arn:aws[a-zA-Z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+$'
+
+Globals:
+  Function:
+    Timeout: 900
+    MemorySize: 512
+    Runtime: python3.12
+    Architectures:
+      - x86_64
+
+Resources:
+  PreferencesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub '${AWS::StackName}-preferences'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: preference_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: preference_id
+          KeyType: HASH
+      SSESpecification:
+        SSEEnabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+
+  ArticlesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub '${AWS::StackName}-articles'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: article_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: article_id
+          KeyType: HASH
+      SSESpecification:
+        SSEEnabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+
+  NewsNotificationTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${AWS::StackName}-notifications'
+      DisplayName: AWS News Learning Agent
+      Subscription:
+        - Endpoint: !Ref UserEmail
+          Protocol: email
+
+  FeedbackApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      StageName: Prod
+      Description: Signed feedback endpoint for the daily AWS news digest
+      EndpointConfiguration:
+        Type: REGIONAL
+      MethodSettings:
+        - ResourcePath: /*
+          HttpMethod: '*'
+          ThrottlingRateLimit: 5
+          ThrottlingBurstLimit: 10
+
+  FetchRssFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-fetch-rss'
+      CodeUri: src/fetch_rss/
+      Handler: app.lambda_handler
+      Description: Fetches AWS RSS feeds and publishes one filtered daily digest
+      Environment:
+        Variables:
+          PREFERENCES_TABLE: !Ref PreferencesTable
+          ARTICLES_TABLE: !Ref ArticlesTable
+          SIGNING_KEY_SECRET_ID: !Ref SigningKeySecretArn
+          SNS_TOPIC_ARN: !Ref NewsNotificationTopic
+          API_GATEWAY_URL: !Sub 'https://${FeedbackApi}.execute-api.${AWS::Region}.amazonaws.com/Prod/feedback'
+          BEDROCK_MODEL_ID: us.amazon.ergo-1.0
+          BEDROCK_MAX_TOKENS: '8192'
+      Policies:
+        - Statement:
+            - Sid: ReadLearnedPreferences
+              Effect: Allow
+              Action:
+                - dynamodb:Scan
+              Resource: !GetAtt PreferencesTable.Arn
+            - Sid: TrackProcessedArticles
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+              Resource: !GetAtt ArticlesTable.Arn
+            - Sid: PublishDailyDigest
+              Effect: Allow
+              Action:
+                - sns:Publish
+              Resource: !Ref NewsNotificationTopic
+            - Sid: ReadSigningKey
+              Effect: Allow
+              Action:
+                - secretsmanager:GetSecretValue
+              Resource: !Ref SigningKeySecretArn
+            - Sid: InvokeErgoInferenceProfile
+              Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+              Resource:
+                - !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/us.amazon.ergo-1.0'
+            - Sid: InvokeErgoDestinationModels
+              Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+              Resource:
+                - !Sub 'arn:${AWS::Partition}:bedrock:us-east-1::foundation-model/amazon.ergo-1.0'
+                - !Sub 'arn:${AWS::Partition}:bedrock:us-east-2::foundation-model/amazon.ergo-1.0'
+                - !Sub 'arn:${AWS::Partition}:bedrock:us-west-1::foundation-model/amazon.ergo-1.0'
+                - !Sub 'arn:${AWS::Partition}:bedrock:us-west-2::foundation-model/amazon.ergo-1.0'
+              Condition:
+                StringEquals:
+                  bedrock:InferenceProfileArn: !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/us.amazon.ergo-1.0'
+      Events:
+        DailySchedule:
+          Type: ScheduleV2
+          Properties:
+            ScheduleExpression: cron(0 5 * * ? *)
+            ScheduleExpressionTimezone: America/Chicago
+            Description: Run at 5am Central every day
+            State: ENABLED
+            FlexibleTimeWindow:
+              Mode: 'OFF'
+            RetryPolicy:
+              MaximumRetryAttempts: 0
+
+  RecordFeedbackFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-record-feedback'
+      CodeUri: src/record_feedback/
+      Handler: app.lambda_handler
+      Timeout: 30
+      MemorySize: 256
+      ReservedConcurrentExecutions: 2
+      Description: Validates signed feedback links and records preferences
+      Environment:
+        Variables:
+          PREFERENCES_TABLE: !Ref PreferencesTable
+          ARTICLES_TABLE: !Ref ArticlesTable
+          SIGNING_KEY_SECRET_ID: !Ref SigningKeySecretArn
+      Policies:
+        - Statement:
+            - Sid: ReadArticleMetadata
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+              Resource: !GetAtt ArticlesTable.Arn
+            - Sid: WriteFeedbackOnce
+              Effect: Allow
+              Action:
+                - dynamodb:PutItem
+              Resource: !GetAtt PreferencesTable.Arn
+            - Sid: ReadSigningKey
+              Effect: Allow
+              Action:
+                - secretsmanager:GetSecretValue
+              Resource: !Ref SigningKeySecretArn
+      Events:
+        FeedbackApiGetEvent:
+          Type: Api
+          Properties:
+            RestApiId: !Ref FeedbackApi
+            Path: /feedback
+            Method: GET
+        FeedbackApiPostEvent:
+          Type: Api
+          Properties:
+            RestApiId: !Ref FeedbackApi
+            Path: /feedback
+            Method: POST
+
+  FetchRssFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${FetchRssFunction}'
+      RetentionInDays: 30
+
+  RecordFeedbackFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${RecordFeedbackFunction}'
+      RetentionInDays: 30
+
+Outputs:
+  FeedbackApiUrl:
+    Description: Signed feedback endpoint
+    Value: !Sub 'https://${FeedbackApi}.execute-api.${AWS::Region}.amazonaws.com/Prod/feedback'
+
+  SNSTopicArn:
+    Description: SNS topic for the daily digest
+    Value: !Ref NewsNotificationTopic
+
+  PreferencesTableName:
+    Description: DynamoDB table storing learned preferences
+    Value: !Ref PreferencesTable
+
+  ArticlesTableName:
+    Description: DynamoDB table storing processed articles and run state
+    Value: !Ref ArticlesTable

@@ -1,0 +1,16 @@
+# Copy to samconfig.toml and replace the example values.
+# NEVER commit samconfig.toml: it contains your email and account-specific ARN.
+
+version = 0.1
+
+[default]
+[default.deploy]
+[default.deploy.parameters]
+stack_name = "aws-news-learning-agent"
+region = "us-east-1"
+capabilities = "CAPABILITY_IAM"
+parameter_overrides = "UserEmail=your.email@example.com SigningKeySecretArn=arn:aws:secretsmanager:us-east-1:123456789012:secret:aws-news-learning-agent-signing-key-example"
+confirm_changeset = true
+disable_rollback = false
+resolve_s3 = true
+s3_prefix = "aws-news-learning-agent"
